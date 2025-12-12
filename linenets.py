@@ -312,7 +312,7 @@ class MaskHead(nn.Module):
         x = self.conv(feat)
         if out_size is not None:
             x = F.interpolate(x, size=out_size, mode="bilinear", align_corners=False)
-        return torch.sigmoid(x)
+        return {"logits": x, "mask": torch.sigmoid(x)}
 
 
 class PolylineHead(nn.Module):
@@ -339,7 +339,7 @@ class PolylineHead(nn.Module):
         self.conv_heatmap = nn.Conv2d(mid_ch, 1, kernel_size=1, bias=True)
         self.conv_k_heatmaps = nn.Conv2d(mid_ch, self.k, kernel_size=1, bias=True)
         self.pool_vis = nn.AdaptiveAvgPool2d((1))
-
+        self.sigmoid = nn.Sigmoid()
         self.attn_conv = nn.Sequential(
             nn.Conv2d(inp, 1, kernel_size=3, padding=1, bias=False), nn.Sigmoid()
         )
@@ -373,17 +373,28 @@ class PolylineHead(nn.Module):
             attn = self.attn_conv(feat)
             x *= attn
 
-        heatmap = self.conv_heatmap(x)  # [B,1,H,W]
+        logit = self.conv_heatmap(x)  # [B,1,H,W]
+        heatmap = self.sigmoid(logit)
 
-        k_heatmaps = self.conv_k_heatmaps(x)  # [B,K,H,W]
-        k_heatmaps *= torch.sigmoid(heatmap) + 1.0
+        k_logits = self.conv_k_heatmaps(x)  # [B,K,H,W]
+        k_logits *= heatmap + 1.0
+        k_heatmaps = self.sigmoid(k_logits)
 
-        coords = self.spatial_softmax_2d(k_heatmaps)
+        vis_logits = self.pool_vis(k_logits)
+        vis_logits = vis_logits.view(k_logits.shape[0], self.k)  # [B, K]
+        vis = self.sigmoid(vis_logits)
 
-        vis_logits = self.pool_vis(k_heatmaps)
-        vis_logits = vis_logits.view(k_heatmaps.shape[0], self.k)  # [B, K]
+        coords = self.spatial_softmax_2d(k_logits)
 
-        return heatmap, k_heatmaps, coords, vis_logits
+        return {
+            "logits": logit,
+            "heatmap": heatmap,
+            "k_logits": k_logits,
+            "k_heatmaps": k_heatmaps,
+            "vis_logits": vis_logits,
+            "vis": vis,
+            "coords": coords,
+        }
 
 
 class RouteClassifier(nn.Module):
@@ -412,7 +423,7 @@ class RouteClassifier(nn.Module):
             probs = torch.sigmoid(x)
         else:
             probs = F.softmax(x, dim=1)
-        return x, probs
+        return {"logits": x, "probs": probs}
 
 
 # ---------------------------
@@ -509,16 +520,19 @@ class LineNetS(nn.Module):
         out = {}
 
         # polyline
-        heatmap, k_heatmaps, coords, vis_logits = self.poly_head(fused)
-        out["poly_heatmap"] = heatmap  # needs upsample externally
-        out["poly_k_heatmaps"] = k_heatmaps
-        out["poly_points"] = coords  # normalized coords (0..1)
-        out["poly_vis"] = vis_logits
+        poly_out = self.poly_head(fused)
+        out["poly_logits"] = poly_out["logits"]
+        out["poly_heatmap"] = poly_out["heatmap"]
+        out["poly_k_logits"] = poly_out["k_logits"]
+        out["poly_k_heatmaps"] = poly_out["k_heatmaps"]
+        out["poly_vis_logits"] = poly_out["vis_logits"]
+        out["poly_vis"] = poly_out["vis"]
+        out["poly_points"] = poly_out["coords"]  # normalized coords (0..1)
 
         # route classifier
-        rlogits, rprob = self.rcls_head(fused)
-        out["route_logits"] = rlogits
-        out["route_prob"] = rprob
+        route_out = self.rcls_head(fused)
+        out["route_logits"] = route_out["logits"]
+        out["route_prob"] = route_out["probs"]
 
         # mask (train-only)
         if return_mask:
@@ -528,8 +542,9 @@ class LineNetS(nn.Module):
                 up_size = (x.shape[2], x.shape[3])
             else:
                 up_size = upsample_mask_to
-            mask = self.mask_head(fused, out_size=up_size)
-            out["mask"] = mask
+            mask_out = self.mask_head(fused, out_size=up_size)
+            out["mask_logits"] = mask_out["logits"]
+            out["mask"] = mask_out["mask"]
         return out
 
 
@@ -549,9 +564,14 @@ class ExportWrapper(nn.Module):
     def forward(self, x):
         out = self.model(x, return_mask=False)
         return (
+            out["poly_logits"],
             out["poly_heatmap"],
+            out["poly_k_logits"],
             out["poly_k_heatmaps"],
+            out["poly_vis_logits"],
+            out["poly_vis"],
             out["poly_points"],
+            out["route_logits"],
             out["route_prob"],
         )
 
@@ -585,9 +605,14 @@ def export_onnx(
             opset_version=opset,
             input_names=["input"],
             output_names=[
+                "poly_logits",
                 "poly_heatmap",
+                "poly_k_logits",
                 "poly_k_heatmaps",
+                "poly_vis_logits",
+                "poly_vis",
                 "poly_points",
+                "route_logits",
                 "route_prob",
             ],
             verbose=verbose,
@@ -608,14 +633,19 @@ if __name__ == "__main__":
     model.eval()
     # example input: Bx1x384x256 (vertical orientation)
     inp = torch.randn(2, 1, 384, 256)
+    print("Input shape:", inp.shape)
     out = model(inp, return_mask=True)
     print("Outputs keys:", list(out.keys()))
+    print("poly_logits:", out["poly_logits"].shape)
     print("poly_heatmap:", out["poly_heatmap"].shape)
+    print("poly_k_logits:", out["poly_k_logits"].shape)
     print("poly_k_heatmaps:", out["poly_k_heatmaps"].shape)
-    print("poly_points:", out["poly_points"].shape)
+    print("poly_vis_logits:", out["poly_vis_logits"].shape)
     print("poly_vis:", out["poly_vis"].shape)
-    print("route_prob:", out["route_prob"].shape)
+    print("poly_points:", out["poly_points"].shape)
     print("route_logits:", out["route_logits"].shape)
+    print("route_prob:", out["route_prob"].shape)
+    print("mask_logits:", out["mask_logits"].shape)
     print("mask:", out["mask"].shape)
     # export onnx (mask dropped)
     export_onnx(model, "linenets_export.onnx", input_shape=(1, 1, 384, 256), opset=12)
