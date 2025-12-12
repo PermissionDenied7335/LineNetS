@@ -62,7 +62,7 @@ class LineNetSLoss(nn.Module):
         else:  # mse
             pts = self.l2(out["poly_points"], gt["poly_points"])
         vis = gt["poly_vis"].unsqueeze(-1)
-        loss["pts"] = (pts * vis).mean()
+        loss["pts"] = (pts * vis).sum() / (vis.sum() + 1e-8)
 
         # point visiblity(before sigmoid): BCEWithLogitsLoss
         loss["vis"] = self.bce(out["poly_vis_logits"], gt["poly_vis"])
